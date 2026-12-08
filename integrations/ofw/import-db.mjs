@@ -206,23 +206,66 @@ function months(startYear,endYear) {
   }
   return out;
 }
+function calendarPlan(windows, snapshots, nowMs, cap=2) {
+  const today=new Date(nowMs).toISOString().slice(0,10);
+  const nearEnd=new Date(nowMs+120*86400000).toISOString().slice(0,10);
+  const recentStart=new Date(nowMs-30*86400000).toISOString().slice(0,10);
+  const byStart=new Map(snapshots.map(s=>[s.window_start,s]));
+  const due=windows.map(w=>{
+    const s=byStart.get(w.start);
+    const missing=!s||s.window_end!==w.end;
+    const active=w.start<=today&&w.end>=today;
+    const near=w.start<=nearEnd&&w.end>=recentStart;
+    const interval=active?6*3600000:near?24*3600000:30*86400000;
+    const last=missing?0:Date.parse(s.last_seen_at);
+    return {...w,missing,active,near,last:Number.isFinite(last)?last:0,due:missing||!Number.isFinite(last)||nowMs-last>=interval};
+  });
+  return {missing:due.filter(w=>w.missing).length, due:due.filter(w=>w.due).length, selected:due.filter(w=>w.due).sort((a,b)=>(Number(b.active)-Number(a.active))||(Number(b.missing)-Number(a.missing))||(Number(b.near)-Number(a.near))||(a.last-b.last)||a.start.localeCompare(b.start)).slice(0,cap)};
+}
+function calendarBackoff(failures, nowMs){return new Date(nowMs+Math.min(24,6*2**Math.min(2,Math.max(0,failures-1)))*3600000).toISOString()}
 async function importCalendar(mcp,db,account,runId,stats){
-  const endYear=new Date().getUTCFullYear()+1;
-  for(const {start,end} of months(CALENDAR_START_YEAR,endYear)){
-    // Full payload includes guardianData/SCHEDULE custody grid where supplied.
-    const data=await mcp.call('ofw_list_events',{startDate:start,endDate:end,detailed:true,timeZone:TIMEZONE,format:'json'});
-    if(!nonemptyObject(data)||!Array.isArray(data.calendarItems))
-      throw new Error('Unrecognized calendar response for '+start+'..'+end+'; not silently skipping this window.');
+  const now=Date.now();
+  const endYear=new Date(now).getUTCFullYear()+1;
+  const windows=months(CALENDAR_START_YEAR,endYear);
+  const snapshots=await db.call('ofw_calendar_snapshots',{params:{select:'window_start,window_end,last_seen_at',source_account:'eq.'+account,limit:500}});
+  if(!Array.isArray(snapshots))throw new Error('Calendar snapshot inventory unavailable');
+  const plan=calendarPlan(windows,snapshots,now);
+  const previous=await db.call('ofw_import_runs',{params:{select:'metadata',source_account:'eq.'+account,id:'neq.'+runId,order:'started_at.desc',limit:10}});
+  const previousCalendar=Array.isArray(previous)?previous.find(r=>r.metadata?.calendarSync)?.metadata?.calendarSync:null;
+  const priorFailures=Number.isInteger(previousCalendar?.failures)?previousCalendar.failures:0;
+  const retryAt=Date.parse(previousCalendar?.nextAttemptAt||'');
+  const result={status:'completed',missingBefore:plan.missing,missingRemaining:plan.missing,dueBefore:plan.due,windowsRequested:0,failures:0,nextAttemptAt:null};
+  stats.calendarSync=result;
+  if(Number.isFinite(retryAt)&&retryAt>now){
+    Object.assign(result,{status:'deferred_rate_limit',failures:priorFailures,nextAttemptAt:previousCalendar.nextAttemptAt});
+    return result;
+  }
+  for(const w of plan.selected){
+    const {start,end}=w;
+    result.windowsRequested++;
+    let data;
+    try{
+      data=await mcp.call('ofw_list_events',{startDate:start,endDate:end,detailed:true,timeZone:TIMEZONE,format:'json'});
+    }catch(e){
+      if(!/rate[ -]?limit|too many requests|\b429\b/i.test(String(e?.message||e)))throw e;
+      const failures=priorFailures+1;
+      Object.assign(result,{status:'rate_limited',failures,nextAttemptAt:calendarBackoff(failures,Date.now())});
+      console.warn('OFW calendar rate limit; deferring calendar requests until '+result.nextAttemptAt);
+      return result;
+    }
+    if(!nonemptyObject(data)||!Array.isArray(data.calendarItems))throw new Error('Unrecognized calendar response for '+start+'..'+end);
     await db.upsert('ofw_calendar_snapshots',[{
       source_account:account,window_start:start,window_end:end,time_zone:TIMEZONE,
-      raw_payload:data,item_count:data.calendarItems.length,last_import_run_id:runId
+      raw_payload:data,item_count:data.calendarItems.length,last_import_run_id:runId,last_seen_at:new Date().toISOString()
     }],'source_account,window_start,window_end','merge');
     const rows=data.calendarItems.map(item=>mapEvent(item,account,runId));
     await db.upsert('ofw_calendar_items',rows,'source_account,event_key');
     stats.calendarItems+=rows.length;
     stats.calendarWindows++;
-    if(stats.calendarWindows%8===0)console.log('Imported calendar windows '+stats.calendarWindows+' (through '+end+')');
+    if(w.missing)result.missingRemaining--;
   }
+  if(result.missingRemaining>0)result.status='backfill_pending';
+  return result;
 }
 export async function importToDatabase({mcp,baseUrl,key,remainingOnly=false}) {
   const account=sourceAccount();
@@ -265,8 +308,10 @@ export async function importToDatabase({mcp,baseUrl,key,remainingOnly=false}) {
     }
     // OFW drafts are never read, mirrored or saved here. Outbound draft
     // creation uses the separate "draft" command, with no historic sync.
-    await importCalendar(mcp,db,account,runId,stats);
-    await importExpenses({mcp,db,account,runId,stats});
+    const calendar=await importCalendar(mcp,db,account,runId,stats);
+    const calendarThrottled=['rate_limited','deferred_rate_limit'].includes(calendar.status);
+    if(!calendarThrottled)await importExpenses({mcp,db,account,runId,stats});
+    else stats.expenseSyncDeferred='OFW rate-limit cooldown';
     const expected=stats.inbox+stats.sent;
     if(stats.messages!==expected)throw new Error('Inbox + Sent record totals disagree.');
     // Verify the table's actual source-scoped count, not merely successful HTTP writes.
@@ -278,22 +323,24 @@ export async function importToDatabase({mcp,baseUrl,key,remainingOnly=false}) {
     if(!match)throw new Error('Unable to verify PostgREST message count after insert.');
     const existing=Number(match[1]);
     if(existing<expected)throw new Error('Database contains only '+existing+' of '+expected+' expected OFW message IDs');
+    const complete=calendar.status==='completed';
+    const importStatus=complete?'completed':'partial';
     await db.call('ofw_import_runs',{
       method:'PATCH',params:{id:'eq.'+runId},
-      data:{status:'completed',completed_at:new Date().toISOString(),expected_messages:expected,imported_messages:stats.messages,
-        error_count:0,error_summary:null,
+      data:{status:importStatus,completed_at:new Date().toISOString(),expected_messages:expected,imported_messages:stats.messages,
+        error_count:calendarThrottled?1:0,error_summary:complete?null:'calendar_'+calendar.status,
         metadata:{...stats,source:SOURCE,mode:remainingOnly?'recovery-db-import':'initial-db-import',account,calendarFromYear:CALENDAR_START_YEAR,verifiedDatabaseMessageCount:existing,unreadBodiesFetched:false,draftsImported:false,attachmentBytesImported:false}},
       prefer:'return=minimal'
     });
-    console.log(JSON.stringify({ok:true,status:'completed',runId,project:'zhnpbajmumsbejyoqysr',stats,verifiedDatabaseMessageCount:existing,
+    console.log(JSON.stringify({ok:complete,status:importStatus,runId,project:'zhnpbajmumsbejyoqysr',stats,verifiedDatabaseMessageCount:existing,
       unreadMessagesOpened:false,ofwMessagesSent:false,lovableDatabaseTouched:false,draftsImported:false,
-      note:'Messages, calendar and expenses imported. Drafts deliberately excluded. Binary attachments must be archived separately.'},null,2));
+      note:'Messages verified. Calendar uses bounded incremental refresh; see calendarSync for coverage and cooldown. Drafts excluded; binary attachments archived separately.'},null,2));
   }catch(e){
     error=e;
     try{
       await db.call('ofw_import_runs',{
         method:'PATCH',params:{id:'eq.'+runId},
-        data:{status:'partial',error_count:1,error_summary:String(e?.message||e).slice(0,450),imported_messages:stats.messages,metadata:{...stats,account,unreadBodiesFetched:false}},
+        data:{status:'partial',completed_at:new Date().toISOString(),error_count:1,error_summary:String(e?.message||e).slice(0,450),imported_messages:stats.messages,metadata:{...stats,account,unreadBodiesFetched:false}},
         prefer:'return=minimal'
       });
     }catch{}
